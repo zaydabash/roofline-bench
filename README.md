@@ -79,8 +79,8 @@ kernel's fault anymore, it's the hardware's.
 ## Roadmap (Phase A -> C)
 
 - [x] matmul: naive torch vs. Triton, with roofline scoring
-- [ ] softmax (in progress): memory-bound, demonstrates why kernel fusion matters
-- [ ] fused attention: a mini FlashAttention, the big one
+- [x] softmax: memory-bound, demonstrates why kernel fusion matters
+- [ ] fused attention (next): a mini FlashAttention, the big one
 - [ ] layer norm / RMSNorm: small, but a good memory-access-pattern case study
 - [ ] dashboard: pull all kernel results into one comparison view +
       roofline scatter plot
@@ -103,3 +103,24 @@ wrapper's own per-call overhead dominating at those small shapes, not
 a bad config choice. The fix bypasses the wrapper below a size
 threshold, calling the kernel directly with the original fixed config,
 while keeping the autotuned path above it.
+
+## Notes on the softmax kernel specifically
+
+The naive multi-pass version (max, subtract, exp, sum, divide as five
+separate torch ops) moves roughly 4x more bytes than the fused Triton
+kernel, by construction -- that reduction is guaranteed at every size.
+But it only shows up as a wall-clock win at n_cols >= 2048: below
+that, our kernel's one-program-per-row launch overhead outweighs the
+bytes it saves, so PyTorch's five separately-launched (but
+individually well-tuned) ops actually run faster. The crossover point
+matches the ~1024 threshold found in the matmul autotune work above.
+
+## Observed pattern
+
+Both the matmul autotune wrapper and the softmax kernel show the same
+crossover: below roughly 1024 elements per launch, per-call/per-launch
+overhead dominates whatever the kernel itself saves, and above it the
+kernel's real work dominates instead. This looks like a property of
+this hardware/launch path more than of either kernel specifically --
+worth watching for in fused attention next, since it also launches per
+row/block and could show the same small-shape penalty.

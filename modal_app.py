@@ -29,30 +29,35 @@ image = (
 
 @app.function(gpu="A100", image=image, timeout=600)
 def run_benchmark():
-    from roofline_bench.benchmark import run_matmul_sweep
-    return run_matmul_sweep()
+    from roofline_bench.benchmark import run_matmul_sweep, run_softmax_sweep
+    run_matmul_sweep()
+    run_softmax_sweep()
 
 
 @app.function(gpu="A100", image=image, timeout=300)
 def run_correctness_check():
-    """Quick sanity check: does the Triton kernel match PyTorch's
-    output? Run this first, before the full benchmark sweep, so a
+    """Quick sanity check: does each Triton kernel match its PyTorch
+    reference? Run this first, before the full benchmark sweep, so a
     broken kernel fails fast instead of burning GPU time on a sweep
     you can't trust."""
     import torch
     from roofline_bench.matmul import torch_matmul, triton_matmul
+    from roofline_bench.softmax import torch_softmax, triton_softmax
 
     torch.manual_seed(0)
+
     m, n, k = 2048, 2048, 2048
     a = torch.randn(m, k, device="cuda", dtype=torch.float16)
     b = torch.randn(k, n, device="cuda", dtype=torch.float16)
+    matmul_diff = (torch_matmul(a, b) - triton_matmul(a, b)).abs().max().item()
+    print(f"[matmul] max difference: {matmul_diff:.4f} (ok if under ~1.0, fp16 accumulation)")
 
-    out_torch = torch_matmul(a, b)
-    out_triton = triton_matmul(a, b)
-    max_diff = (out_torch - out_triton).abs().max().item()
-    print(f"Max difference between torch and triton output: {max_diff:.4f}")
-    print("(should be small -- fp16 accumulation error, not a bug, if under ~1.0)")
-    return max_diff
+    n_rows, n_cols = 4096, 2048
+    x = torch.randn(n_rows, n_cols, device="cuda", dtype=torch.float16)
+    softmax_diff = (torch_softmax(x) - triton_softmax(x)).abs().max().item()
+    print(f"[softmax] max difference: {softmax_diff:.4f} (ok if under ~0.01, fp16 rounding)")
+
+    return {"matmul": matmul_diff, "softmax": softmax_diff}
 
 
 @app.local_entrypoint()
@@ -61,9 +66,9 @@ def main(check_only: bool = False):
     modal run modal_app.py                  -> correctness check, then full sweep
     modal run modal_app.py --check-only      -> correctness check only
     """
-    diff = run_correctness_check.remote()
-    if diff > 1.0:
-        print(f"Correctness check failed (max diff {diff:.4f}), skipping benchmark sweep.")
+    diffs = run_correctness_check.remote()
+    if diffs["matmul"] > 1.0 or diffs["softmax"] > 0.01:
+        print(f"Correctness check failed ({diffs}), skipping benchmark sweep.")
         return
     if not check_only:
         run_benchmark.remote()
