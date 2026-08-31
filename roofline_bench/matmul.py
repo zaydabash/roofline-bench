@@ -44,6 +44,16 @@ def torch_matmul(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 
 
 if TRITON_AVAILABLE:
+    _AUTOTUNE_CONFIGS = [
+        triton.Config({"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 32}, num_warps=4),
+        triton.Config({"BLOCK_M": 128, "BLOCK_N": 64, "BLOCK_K": 32}, num_warps=4),
+        triton.Config({"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 32}, num_warps=4),
+        triton.Config({"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 32}, num_warps=8),
+        triton.Config({"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 64}, num_warps=8),
+        triton.Config({"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 64}, num_warps=4),
+    ]
+
+    @triton.autotune(configs=_AUTOTUNE_CONFIGS, key=["M", "N", "K"])
     @triton.jit
     def _matmul_kernel(
         a_ptr, b_ptr, c_ptr,
@@ -80,21 +90,40 @@ if TRITON_AVAILABLE:
         mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
         tl.store(c_ptrs, acc.to(tl.float16), mask=mask)
 
+    # Diagnostic (autotune internal timing vs. direct re-measurement) showed
+    # the per-call autotune cache-lookup overhead dominates at small shapes,
+    # not the config it picks. Below this threshold, skip the autotune
+    # wrapper entirely and launch the kernel directly with the plain
+    # baseline config; above it, autotuning's own gains outweigh the wrapper
+    # overhead.
+    _SMALL_SHAPE_MAX = 1024
+    _BASELINE_BLOCK_M, _BASELINE_BLOCK_N, _BASELINE_BLOCK_K = 64, 64, 32
+
     def triton_matmul(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         M, K = a.shape
         K2, N = b.shape
         assert K == K2
         c = torch.empty((M, N), device=a.device, dtype=torch.float16)
-        BLOCK_M, BLOCK_N, BLOCK_K = 64, 64, 32
-        grid = (triton.cdiv(M, BLOCK_M), triton.cdiv(N, BLOCK_N))
-        _matmul_kernel[grid](
-            a, b, c,
-            M, N, K,
-            a.stride(0), a.stride(1),
-            b.stride(0), b.stride(1),
-            c.stride(0), c.stride(1),
-            BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K,
-        )
+        if max(M, N, K) <= _SMALL_SHAPE_MAX:
+            grid = (triton.cdiv(M, _BASELINE_BLOCK_M), triton.cdiv(N, _BASELINE_BLOCK_N))
+            _matmul_kernel.fn[grid](
+                a, b, c,
+                M, N, K,
+                a.stride(0), a.stride(1),
+                b.stride(0), b.stride(1),
+                c.stride(0), c.stride(1),
+                BLOCK_M=_BASELINE_BLOCK_M, BLOCK_N=_BASELINE_BLOCK_N, BLOCK_K=_BASELINE_BLOCK_K,
+                num_warps=4,
+            )
+        else:
+            grid = lambda META: (triton.cdiv(M, META["BLOCK_M"]), triton.cdiv(N, META["BLOCK_N"]))
+            _matmul_kernel[grid](
+                a, b, c,
+                M, N, K,
+                a.stride(0), a.stride(1),
+                b.stride(0), b.stride(1),
+                c.stride(0), c.stride(1),
+            )
         return c
 else:
     def triton_matmul(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
