@@ -14,6 +14,7 @@ from roofline_bench.gpu_specs import GPUS, detect_gpu
 from roofline_bench.matmul import torch_matmul, triton_matmul, matmul_flops, matmul_bytes
 from roofline_bench.softmax import torch_softmax, triton_softmax, softmax_flops, softmax_bytes
 from roofline_bench.attention import naive_attention, triton_attention, attention_flops, attention_bytes
+from roofline_bench.layernorm import naive_layernorm, triton_layernorm, layernorm_flops, layernorm_bytes
 from roofline_bench.roofline import KernelMeasurement, analyze, print_report
 
 
@@ -153,6 +154,45 @@ def run_attention_sweep(batch: int = 2, n_heads: int = 8, head_dim: int = 64,
     return results
 
 
+def run_layernorm_sweep(n_rows: int = 4096, n_cols_values=(512, 1024, 2048, 4096)):
+    """Same convention as softmax: rows fixed at 4096, sweeping
+    n_cols, since row length is what determines memory traffic here
+    too."""
+    gpu_key = detect_gpu()
+    gpu = GPUS[gpu_key]
+    print(f"Detected GPU: {gpu.name}\n")
+
+    results = []
+    for n_cols in n_cols_values:
+        x = torch.randn(n_rows, n_cols, device="cuda", dtype=torch.float16)
+        weight = torch.randn(n_cols, device="cuda", dtype=torch.float16)
+        bias = torch.randn(n_cols, device="cuda", dtype=torch.float16)
+
+        flops = layernorm_flops(n_rows, n_cols)
+        nbytes = layernorm_bytes(n_rows, n_cols)
+
+        naive_time = time_kernel(naive_layernorm, x, weight, bias)
+        naive_result = analyze(
+            KernelMeasurement(f"naive_layernorm ({n_rows}x{n_cols})", flops, nbytes, naive_time),
+            gpu,
+        )
+        results.append(naive_result)
+        print_report(naive_result)
+
+        try:
+            triton_time = time_kernel(triton_layernorm, x, weight, bias)
+            triton_result = analyze(
+                KernelMeasurement(f"triton_layernorm ({n_rows}x{n_cols})", flops, nbytes, triton_time),
+                gpu,
+            )
+            results.append(triton_result)
+            print_report(triton_result)
+        except RuntimeError as e:
+            print(f"\nSkipping Triton kernel: {e}")
+
+    return results
+
+
 if __name__ == "__main__":
     if not torch.cuda.is_available():
         print("No CUDA GPU available -- run this via Modal (modal run modal_app.py) "
@@ -161,3 +201,4 @@ if __name__ == "__main__":
         run_matmul_sweep()
         run_softmax_sweep()
         run_attention_sweep()
+        run_layernorm_sweep()
