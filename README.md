@@ -79,7 +79,7 @@ kernel's fault anymore, it's the hardware's.
 ## Roadmap (Phase A -> C)
 
 - [x] matmul: naive torch vs. Triton, with roofline scoring
-- [ ] softmax: memory-bound, demonstrates why kernel fusion matters
+- [ ] softmax (in progress): memory-bound, demonstrates why kernel fusion matters
 - [ ] fused attention: a mini FlashAttention, the big one
 - [ ] layer norm / RMSNorm: small, but a good memory-access-pattern case study
 - [ ] dashboard: pull all kernel results into one comparison view +
@@ -95,5 +95,11 @@ beating cuBLAS on attempt one, it's being able to explain *why* it
 loses, in roofline terms, which is a more valuable skill than a fast
 kernel with no understanding behind it.
 
-Next iteration once this baseline works: try `triton.autotune` over
-different `BLOCK_M/N/K` sizes and see how much of the gap it closes.
+The fixed-config kernel above was running at only ~60% of cuBLAS's
+throughput at 1024 and up. Adding `triton.autotune` over `BLOCK_M/N/K`
+and `num_warps` closed that gap at 2048/4096 (up to ~55-57% of
+roofline), but initially regressed 512/1024 -- traced to the autotune
+wrapper's own per-call overhead dominating at those small shapes, not
+a bad config choice. The fix bypasses the wrapper below a size
+threshold, calling the kernel directly with the original fixed config,
+while keeping the autotuned path above it.
