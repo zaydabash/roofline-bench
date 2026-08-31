@@ -76,13 +76,31 @@ occupancy, unnecessary memory traffic). Above ~80% and you're close to
 what's physically achievable on that chip -- the ceiling isn't the
 kernel's fault anymore, it's the hardware's.
 
+## Results dashboard
+
+Pulls all three kernels' sweep results into one comparison table and
+one roofline scatter plot. Two steps, since the plot itself needs no
+GPU:
+
+```bash
+# one-time GPU spend: runs all three sweeps, saves the results as JSON
+modal run modal_app.py::save_dashboard_data
+
+# reads that JSON locally, no GPU or Modal needed -- rerun any time
+python -m roofline_bench.dashboard
+```
+
+Prints the comparison table to the terminal and saves the scatter plot
+to `dashboard_output/roofline_scatter.png`. Only rerun the Modal step
+when a kernel actually changes; the dashboard script itself is free.
+
 ## Roadmap (Phase A -> C)
 
 - [x] matmul: naive torch vs. Triton, with roofline scoring
 - [x] softmax: memory-bound, demonstrates why kernel fusion matters
 - [x] fused attention: a mini FlashAttention -- Phase A complete
 - [ ] layer norm / RMSNorm: small, but a good memory-access-pattern case study
-- [ ] dashboard: pull all kernel results into one comparison view +
+- [x] dashboard: pull all kernel results into one comparison view +
       roofline scatter plot
 
 ## Notes on the matmul kernel specifically

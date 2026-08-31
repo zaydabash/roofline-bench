@@ -30,9 +30,11 @@ image = (
 @app.function(gpu="A100", image=image, timeout=600)
 def run_benchmark():
     from roofline_bench.benchmark import run_matmul_sweep, run_softmax_sweep, run_attention_sweep
-    run_matmul_sweep()
-    run_softmax_sweep()
-    run_attention_sweep()
+    results = []
+    results += run_matmul_sweep()
+    results += run_softmax_sweep()
+    results += run_attention_sweep()
+    return results
 
 
 @app.function(gpu="A100", image=image, timeout=300)
@@ -82,3 +84,21 @@ def main(check_only: bool = False):
         return
     if not check_only:
         run_benchmark.remote()
+
+
+@app.local_entrypoint()
+def save_dashboard_data(out: str = "benchmark_results.json"):
+    """
+    modal run modal_app.py::save_dashboard_data
+
+    Runs all three sweeps and writes the combined roofline results to
+    a local JSON file for roofline_bench/dashboard.py to read. This is
+    the one GPU spend the dashboard needs -- rerun it only when a
+    kernel changes; roofline_bench/dashboard.py itself reads the cached
+    file with no further Modal cost.
+    """
+    import json
+    results = run_benchmark.remote()
+    with open(out, "w") as f:
+        json.dump(results, f, indent=2)
+    print(f"Wrote {len(results)} results to {out}")
