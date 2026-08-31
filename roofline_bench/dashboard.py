@@ -27,7 +27,10 @@ DEFAULT_PLOT_PATH = "dashboard_output/roofline_scatter.png"
 # One color per kernel family, one marker per implementation, so the
 # scatter reads at a glance: color = which kernel, shape = naive/fused
 # vs the reference.
-FAMILY_COLORS = {"matmul": "tab:blue", "softmax": "tab:orange", "attention": "tab:green"}
+FAMILY_COLORS = {
+    "matmul": "tab:blue", "softmax": "tab:orange",
+    "attention": "tab:green", "layernorm": "tab:red",
+}
 
 
 def _kernel_family(name: str) -> str:
