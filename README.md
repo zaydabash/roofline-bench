@@ -80,7 +80,7 @@ kernel's fault anymore, it's the hardware's.
 
 - [x] matmul: naive torch vs. Triton, with roofline scoring
 - [x] softmax: memory-bound, demonstrates why kernel fusion matters
-- [ ] fused attention (next): a mini FlashAttention, the big one
+- [x] fused attention: a mini FlashAttention -- Phase A complete
 - [ ] layer norm / RMSNorm: small, but a good memory-access-pattern case study
 - [ ] dashboard: pull all kernel results into one comparison view +
       roofline scatter plot
@@ -115,12 +115,37 @@ bytes it saves, so PyTorch's five separately-launched (but
 individually well-tuned) ops actually run faster. The crossover point
 matches the ~1024 threshold found in the matmul autotune work above.
 
+## Notes on the fused attention kernel specifically
+
+`naive_attention` materializes the full `(seq_len x seq_len)` score
+matrix; `triton_attention` fuses QK^T, softmax, and PV into one kernel
+using online softmax (running max, running sum, rescaled accumulator),
+so that matrix never touches HBM. Arithmetic intensity here scales
+linearly with `seq_len` (256/512/1024/2048 FLOPs/byte at
+512/1024/2048/4096), unlike softmax's constant intensity -- attention
+gets more compute-bound as sequences get longer.
+
+| seq_len | naive_attention | triton_attention | speedup |
+|---|---|---|---|
+| 512  | 2.3% | 7.3%  | 3.1x |
+| 1024 | 6.1% | 28.3% | 4.6x |
+| 2048 | 6.5% | 38.0% | 5.8x |
+| 4096 | 6.9% | 40.1% | 5.8x |
+
+Triton wins outright at every size tested, including 512 -- no
+crossover here.
+
 ## Observed pattern
 
-Both the matmul autotune wrapper and the softmax kernel show the same
-crossover: below roughly 1024 elements per launch, per-call/per-launch
-overhead dominates whatever the kernel itself saves, and above it the
-kernel's real work dominates instead. This looks like a property of
-this hardware/launch path more than of either kernel specifically --
-worth watching for in fused attention next, since it also launches per
-row/block and could show the same small-shape penalty.
+Refined understanding after a third kernel: the sub-1024/2048
+crossover from matmul and softmax is not a general rule, it's a
+symptom of a specific setup -- an *optimized* path that carries extra
+per-call or per-launch overhead (the autotune wrapper's cache lookup,
+one Triton program per softmax row) relative to a reference that's
+cheap at small sizes. Fused attention breaks that setup: `naive_attention`
+pays real `O(seq_len^2)` score-matrix traffic and three separate kernel
+launches at *every* size, so there's no small-size regime where it's
+cheap and the optimized kernel is disadvantaged. The crossover shows up
+specifically when the naive path is inexpensive at small scale and the
+fused path's overhead is fixed rather than scaling down with it -- not
+as a general property of fusion or of this hardware.
