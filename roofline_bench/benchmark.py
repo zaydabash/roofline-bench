@@ -13,6 +13,7 @@ import torch
 from roofline_bench.gpu_specs import GPUS, detect_gpu
 from roofline_bench.matmul import torch_matmul, triton_matmul, matmul_flops, matmul_bytes
 from roofline_bench.softmax import torch_softmax, triton_softmax, softmax_flops, softmax_bytes
+from roofline_bench.attention import naive_attention, triton_attention, attention_flops, attention_bytes
 from roofline_bench.roofline import KernelMeasurement, analyze, print_report
 
 
@@ -110,6 +111,48 @@ def run_softmax_sweep(n_rows: int = 4096, n_cols_values=(512, 1024, 2048, 4096))
     return results
 
 
+def run_attention_sweep(batch: int = 2, n_heads: int = 8, head_dim: int = 64,
+                         seq_lens=(512, 1024, 2048, 4096)):
+    """Batch and heads fixed, sweeping seq_len -- that's the dimension
+    that determines how much memory the naive (seq_len x seq_len)
+    score matrix costs, not batch size. Same seq_len values as the
+    matmul/softmax sweeps, to check for the same overhead crossover."""
+    gpu_key = detect_gpu()
+    gpu = GPUS[gpu_key]
+    print(f"Detected GPU: {gpu.name}\n")
+
+    sm_scale = head_dim ** -0.5
+    results = []
+    for seq_len in seq_lens:
+        q = torch.randn(batch, n_heads, seq_len, head_dim, device="cuda", dtype=torch.float16)
+        k = torch.randn(batch, n_heads, seq_len, head_dim, device="cuda", dtype=torch.float16)
+        v = torch.randn(batch, n_heads, seq_len, head_dim, device="cuda", dtype=torch.float16)
+
+        flops = attention_flops(batch, n_heads, seq_len, head_dim)
+        nbytes = attention_bytes(batch, n_heads, seq_len, head_dim)
+
+        naive_time = time_kernel(naive_attention, q, k, v, sm_scale)
+        naive_result = analyze(
+            KernelMeasurement(f"naive_attention (seq_len={seq_len})", flops, nbytes, naive_time),
+            gpu,
+        )
+        results.append(naive_result)
+        print_report(naive_result)
+
+        try:
+            triton_time = time_kernel(triton_attention, q, k, v, sm_scale)
+            triton_result = analyze(
+                KernelMeasurement(f"triton_attention (seq_len={seq_len})", flops, nbytes, triton_time),
+                gpu,
+            )
+            results.append(triton_result)
+            print_report(triton_result)
+        except RuntimeError as e:
+            print(f"\nSkipping Triton kernel: {e}")
+
+    return results
+
+
 if __name__ == "__main__":
     if not torch.cuda.is_available():
         print("No CUDA GPU available -- run this via Modal (modal run modal_app.py) "
@@ -117,3 +160,4 @@ if __name__ == "__main__":
     else:
         run_matmul_sweep()
         run_softmax_sweep()
+        run_attention_sweep()
