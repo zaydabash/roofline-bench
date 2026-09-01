@@ -78,12 +78,12 @@ kernel's fault anymore, it's the hardware's.
 
 ## Results dashboard
 
-Pulls all three kernels' sweep results into one comparison table and
+Pulls all four kernels' sweep results into one comparison table and
 one roofline scatter plot. Two steps, since the plot itself needs no
 GPU:
 
 ```bash
-# one-time GPU spend: runs all three sweeps, saves the results as JSON
+# one-time GPU spend: runs all four sweeps, saves the results as JSON
 modal run modal_app.py::save_dashboard_data
 
 # reads that JSON locally, no GPU or Modal needed -- rerun any time
@@ -99,7 +99,7 @@ when a kernel actually changes; the dashboard script itself is free.
 - [x] matmul: naive torch vs. Triton, with roofline scoring
 - [x] softmax: memory-bound, demonstrates why kernel fusion matters
 - [x] fused attention: a mini FlashAttention -- Phase A complete
-- [ ] layer norm / RMSNorm: small, but a good memory-access-pattern case study
+- [x] layer norm / RMSNorm: small, but a good memory-access-pattern case study
 - [x] dashboard: pull all kernel results into one comparison view +
       roofline scatter plot
 
@@ -153,17 +153,53 @@ gets more compute-bound as sequences get longer.
 Triton wins outright at every size tested, including 512 -- no
 crossover here.
 
+## Notes on the layer norm kernel specifically
+
+`naive_layernorm` is mean, then variance (needs the mean first), then
+normalize + affine (`x_hat * weight + bias`) -- three separate torch
+ops, three HBM round trips. `triton_layernorm` loads each row once
+(the whole row fits in one block, same convention as softmax.py) and
+computes mean, variance, and the normalized+affine output from that
+single resident tile: one read, one write, no re-reads. Not Welford's
+algorithm -- the simple two-step reduction Triton's own tutorial uses,
+which is all you need when the row is already resident rather than
+streamed.
+
+One real bug surfaced building this one: the correctness check failed
+at 0.0234 against a 0.02 threshold on the first attempt. Traced it to
+`naive_layernorm` doing its arithmetic in raw fp16 while
+`triton_layernorm` accumulates in fp32 internally -- `torch_matmul`
+and `torch_softmax` get fp32 accumulation for free from their own
+fused CUDA kernels, but a hand-rolled multi-op reference doesn't.
+Fixed by upcasting `naive_layernorm`'s internals to fp32 (matching
+what any correct layer norm implementation does), which brought the
+diff down to 0.0039 and confirmed it was a precision mismatch between
+references, not an algorithm bug.
+
+| n_cols | naive_layernorm | triton_layernorm |
+|---|---|---|
+| 512  | 2.4% | 14.6% |
+| 1024 | 4.9% | 29.2% |
+| 2048 | 4.5% | 60.2% |
+| 4096 | 4.6% | 77.0% |
+
+Triton wins at every size, same as attention -- no crossover.
+
 ## Observed pattern
 
-Refined understanding after a third kernel: the sub-1024/2048
-crossover from matmul and softmax is not a general rule, it's a
-symptom of a specific setup -- an *optimized* path that carries extra
-per-call or per-launch overhead (the autotune wrapper's cache lookup,
-one Triton program per softmax row) relative to a reference that's
-cheap at small sizes. Fused attention breaks that setup: `naive_attention`
-pays real `O(seq_len^2)` score-matrix traffic and three separate kernel
-launches at *every* size, so there's no small-size regime where it's
-cheap and the optimized kernel is disadvantaged. The crossover shows up
-specifically when the naive path is inexpensive at small scale and the
-fused path's overhead is fixed rather than scaling down with it -- not
-as a general property of fusion or of this hardware.
+Four kernels in, the sub-1024/2048 crossover has a clean explanation:
+it depends entirely on what the *reference* implementation costs, not
+on fusion or this hardware. Matmul and softmax's naive references
+(`torch_matmul`, `torch_softmax`) are PyTorch's own fused, single-launch
+CUDA kernels -- cheap at every size, including small ones -- so our
+kernels' extra per-call/per-launch overhead (the autotune wrapper's
+cache lookup, one Triton program per row) loses to them below
+~1024-2048 before the fused kernel's real work catches up. Attention
+and layer norm's naive references are literal hand-rolled multi-op
+decompositions -- `naive_attention` pays real `O(seq_len^2)`
+score-matrix traffic, `naive_layernorm` pays three to four separate
+kernel launches -- expensive at *every* size, so there's no small-size
+regime where the reference is cheap and the fused kernel is
+disadvantaged. The crossover isn't about fusion, launch count, or
+hardware in general; it's about whether you're benchmarking against a
+cheap built-in or an honestly-naive implementation.

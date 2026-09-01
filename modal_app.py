@@ -29,11 +29,14 @@ image = (
 
 @app.function(gpu="A100", image=image, timeout=600)
 def run_benchmark():
-    from roofline_bench.benchmark import run_matmul_sweep, run_softmax_sweep, run_attention_sweep
+    from roofline_bench.benchmark import (
+        run_matmul_sweep, run_softmax_sweep, run_attention_sweep, run_layernorm_sweep,
+    )
     results = []
     results += run_matmul_sweep()
     results += run_softmax_sweep()
     results += run_attention_sweep()
+    results += run_layernorm_sweep()
     return results
 
 
@@ -47,6 +50,7 @@ def run_correctness_check():
     from roofline_bench.matmul import torch_matmul, triton_matmul
     from roofline_bench.softmax import torch_softmax, triton_softmax
     from roofline_bench.attention import naive_attention, triton_attention
+    from roofline_bench.layernorm import naive_layernorm, triton_layernorm
 
     torch.manual_seed(0)
 
@@ -69,7 +73,17 @@ def run_correctness_check():
     attention_diff = (naive_attention(q, k_, v, sm_scale) - triton_attention(q, k_, v, sm_scale)).abs().max().item()
     print(f"[attention] max difference: {attention_diff:.4f} (ok if under ~0.05, online-softmax rounding)")
 
-    return {"matmul": matmul_diff, "softmax": softmax_diff, "attention": attention_diff}
+    n_rows, n_cols = 4096, 2048
+    x = torch.randn(n_rows, n_cols, device="cuda", dtype=torch.float16)
+    weight = torch.randn(n_cols, device="cuda", dtype=torch.float16)
+    bias = torch.randn(n_cols, device="cuda", dtype=torch.float16)
+    layernorm_diff = (naive_layernorm(x, weight, bias) - triton_layernorm(x, weight, bias)).abs().max().item()
+    print(f"[layernorm] max difference: {layernorm_diff:.4f} (ok if under ~0.02, fp16 rounding)")
+
+    return {
+        "matmul": matmul_diff, "softmax": softmax_diff,
+        "attention": attention_diff, "layernorm": layernorm_diff,
+    }
 
 
 @app.local_entrypoint()
@@ -79,7 +93,8 @@ def main(check_only: bool = False):
     modal run modal_app.py --check-only      -> correctness check only
     """
     diffs = run_correctness_check.remote()
-    if diffs["matmul"] > 1.0 or diffs["softmax"] > 0.01 or diffs["attention"] > 0.05:
+    if (diffs["matmul"] > 1.0 or diffs["softmax"] > 0.01
+            or diffs["attention"] > 0.05 or diffs["layernorm"] > 0.02):
         print(f"Correctness check failed ({diffs}), skipping benchmark sweep.")
         return
     if not check_only:
